@@ -1,0 +1,6 @@
+{
+  "name": "Hinge Agent Studio",
+  "description": "Control dashboard, live Gemini vision sandbox, and macOS iPhone Mirroring bridge for automated Hinge messaging.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

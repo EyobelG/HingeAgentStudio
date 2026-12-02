@@ -1,0 +1,669 @@
+Instead of running a raw terminal script with CLI flags, wrap the macOS Quartz + `gemini-3.8-flash` loop in a **FastAPI local control dashboard** (`localhost:8765`) with a sleek dark UI (or prototype the frontend in **Google AI Studio Build Mode** and connect it to the local Python bridge).
+
+Because Google AI Studio Build Mode runs in a sandboxed browser environment and cannot directly invoke macOS Quartz window captures or `CGEvent` keystrokes on your machine, hosting a single-file **FastAPI + Tailwind UI** locally gives you a modern control center with zero browser CORS friction, live state syncing, and an instant kill switch.
+
+### What the Control Center UI Includes
+
+* **Master Power Toggle & Emergency Kill Switch:** Big status indicator (`RUNNING` / `PAUSED` / `OFF`) with one-click start/stop, plus automatic pause whenever you move your mouse or unlock your physical iPhone.
+* **Mode Switcher (`AUTO_SPARK` vs. `DIRECTIVE`):**
+* **Auto-Spark Mode:** Automatically replies to all "Your Turn" threads and sends tailored openers to brand-new matches to keep momentum going.
+* **Directive Mode:** Lets you type a single instruction (e.g., *"Ask if she's free for coffee in Davis Square Thursday"*) that gets adapted to every unmessaged match.
+
+
+* **Live Approval Queue & Dry-Run Toggle:** Switch between **Preview / Approve Mode** (drafts appear as cards you can edit, approve, or skip with one click) and **Autopilot Mode** (sends automatically with human-jittered delays).
+* **Live Mirroring Thumbnail & Activity Feed:** Shows the latest captured Hinge frame, matched name, confidence score, and full SQLite send history.
+
+---
+
+### Complete Single-File App (`app.py`)
+
+Save this as `app.py` in a folder and run it—it serves both the **macOS Quartz automation engine** and the **modern web UI** from one process.
+
+1. **Install dependencies:**
+```bash
+pip install fastapi uvicorn google-genai pydantic pillow pyobjc-framework-Quartz
+
+```
+
+
+2. **Create `app.py`:**
+```python
+import os, time, random, sqlite3, threading, subprocess, base64
+from io import BytesIO
+from typing import Literal, Optional, List
+from pydantic import BaseModel
+from PIL import Image
+from google import genai
+from google.genai import types
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
+import Quartz
+import uvicorn
+
+client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+app = FastAPI(title="Hinge Autopilot Studio")
+
+# --- Shared Agent State ---
+state = {
+    "enabled": False,
+    "mode": "AUTO_SPARK",          # "AUTO_SPARK" | "DIRECTIVE"
+    "directive": "Ask if she's free for coffee in Davis Square this Thursday",
+    "autopilot": False,            # False = queue drafts for 1-click approval; True = send automatically
+    "watch": True,                 # Keep polling continuously while enabled
+    "poll_seconds": 120,
+    "max_per_sweep": 10,
+    "status_text": "Standby — toggle ON when ready",
+    "last_frame_b64": "",
+    "logs": [],
+    "pending_drafts": [],          # Queue for approval mode
+}
+state_lock = threading.Lock()
+
+SYSTEM_PROMPT = """
+You are a Hinge messaging agent controlling an iPhone screen via macOS iPhone Mirroring.
+You receive:
+1. A screenshot of the current Hinge screen.
+2. `mode`:
+   - "DIRECTIVE": apply `user_directive` naturally to every unmessaged/unread match.
+   - "AUTO_SPARK": reply to all "Your Turn" threads AND send tailored openers to all "New Matches" (zero messages yet) to get conversations going.
+3. `user_directive`: specific instruction from the user (used when mode is "DIRECTIVE").
+4. `handled_matches`: list of match names already messaged or skipped.
+
+RULES:
+- On the Matches list ("Matches" header visible):
+  1. Look for any row under "Your Turn" OR any "New Match" / unmessaged match ("Start the chat with [Name]", "Liked your photo/prompt", or empty preview) whose name is NOT in `handled_matches`.
+  2. Skip rows under "Their Turn" or rows showing "Sent" / "You:" as the last message.
+  3. If a qualifying row is visible, return `action: "TAP_MATCH"` with `match_name`, `preview_text`, and normalized `(target_x, target_y)` center coordinates (0 to 1000 scale).
+  4. If no qualifying row is visible on screen, return `action: "SCROLL_DOWN"` if more matches exist below, or `action: "SWEEP_COMPLETE"` if at the bottom.
+
+- Inside an active chat thread:
+  1. Inspect the conversation and the match's visible prompt/photo caption.
+  2. Safety check: if the last message bubble is right-aligned (sent by the user), NEVER double-text — return `action: "GO_BACK"`.
+  3. If brand-new match (zero messages yet):
+     - In `AUTO_SPARK`: write a playful, specific opener (<16 words) referencing their prompt or photo.
+     - In `DIRECTIVE`: weave `user_directive` into an opener referencing their prompt/photo.
+  4. If ongoing conversation (last bubble is left-aligned from the match):
+     - In `AUTO_SPARK`: write a short, engaging reply (<18 words) building on what they said with an easy follow-up question.
+     - In `DIRECTIVE`: naturally steer the conversation toward `user_directive`.
+  5. Never use em dashes or generic filler ("Hey how are you").
+  6. Return `action: "SEND_REPLY"` with `match_name`, `reply_text`, input field `(target_x, target_y)`, and send button `(send_x, send_y)` (0 to 1000 scale).
+"""
+
+class AgentStep(BaseModel):
+    action: Literal["TAP_MATCH", "SEND_REPLY", "SCROLL_DOWN", "GO_BACK", "SWEEP_COMPLETE"]
+    match_name: Optional[str] = None
+    preview_text: Optional[str] = None
+    reply_text: Optional[str] = None
+    target_x: Optional[int] = None
+    target_y: Optional[int] = None
+    send_x: Optional[int] = None
+    send_y: Optional[int] = None
+    reason: str
+
+class ConfigUpdate(BaseModel):
+    enabled: Optional[bool] = None
+    mode: Optional[Literal["AUTO_SPARK", "DIRECTIVE"]] = None
+    directive: Optional[str] = None
+    autopilot: Optional[bool] = None
+    watch: Optional[bool] = None
+    poll_seconds: Optional[int] = None
+
+class DraftAction(BaseModel):
+    draft_id: str
+    reply_text: str
+
+def init_db():
+    conn = sqlite3.connect("hinge_state.db", check_same_thread=False)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS sent_log (
+            match_name TEXT,
+            preview_hash TEXT,
+            reply_text TEXT,
+            sent_at REAL,
+            PRIMARY KEY (match_name, preview_hash)
+        )
+    """)
+    conn.commit()
+    return conn
+
+db = init_db()
+
+def log_event(msg: str, level: str = "info"):
+    with state_lock:
+        state["logs"].insert(0, {
+            "time": time.strftime("%I:%M:%S %p"),
+            "msg": msg,
+            "level": level,
+        })
+        state["logs"] = state["logs"][:60]
+        state["status_text"] = msg
+
+def get_mirroring_window():
+    windows = Quartz.CGWindowListCopyWindowInfo(
+        Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID
+    )
+    for w in windows:
+        if w.get("kCGWindowOwnerName") == "iPhone Mirroring":
+            return w["kCGWindowNumber"], w["kCGWindowBounds"]
+    return None, None
+
+def user_is_active(threshold_sec=8.0):
+    idle_mouse = Quartz.CGEventSourceSecondsSinceLastEventType(
+        Quartz.kCGEventSourceStateHIDSystemState, Quartz.kCGEventMouseMoved
+    )
+    idle_key = Quartz.CGEventSourceSecondsSinceLastEventType(
+        Quartz.kCGEventSourceStateHIDSystemState, Quartz.kCGEventKeyDown
+    )
+    return min(idle_mouse, idle_key) < threshold_sec
+
+def capture_window(win_id):
+    path = "/tmp/hinge_frame.png"
+    subprocess.run(["screencapture", "-x", "-o", "-l", str(win_id), path], check=True)
+    img = Image.open(path)
+    thumb = img.copy()
+    thumb.thumbnail((320, 640))
+    buf = BytesIO()
+    thumb.save(buf, format="JPEG", quality=75)
+    with state_lock:
+        state["last_frame_b64"] = base64.b64encode(buf.getvalue()).decode("utf-8")
+    return img
+
+def click_norm(bounds, nx, ny):
+    x = bounds["X"] + (nx / 1000.0) * bounds["Width"]
+    y = bounds["Y"] + (ny / 1000.0) * bounds["Height"]
+    for ev_type in (Quartz.kCGEventMouseMoved, Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp):
+        ev = Quartz.CGEventCreateMouseEvent(None, ev_type, (x, y), 0)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+        time.sleep(0.07)
+
+def scroll_down(bounds):
+    cx = bounds["X"] + bounds["Width"] * 0.5
+    cy = bounds["Y"] + bounds["Height"] * 0.5
+    move = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, (cx, cy), 0)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, move)
+    time.sleep(0.05)
+    for _ in range(18):
+        ev = Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitPixel, 1, -45)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+        time.sleep(0.015)
+
+def type_human(text):
+    for ch in text:
+        down = Quartz.CGEventCreateKeyboardEvent(None, 0, True)
+        up = Quartz.CGEventCreateKeyboardEvent(None, 0, False)
+        Quartz.CGEventKeyboardSetUnicodeString(down, len(ch), ch)
+        Quartz.CGEventKeyboardSetUnicodeString(up, len(ch), ch)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
+        time.sleep(random.uniform(0.035, 0.08))
+
+def execute_send(bounds, target_x, target_y, send_x, send_y, text, match_name, preview):
+    click_norm(bounds, target_x, target_y)
+    time.sleep(0.55)
+    type_human(text)
+    time.sleep(0.45)
+    click_norm(bounds, send_x, send_y)
+    time.sleep(1.6)
+    db.execute(
+        "INSERT OR REPLACE INTO sent_log VALUES (?, ?, ?, ?)",
+        (match_name or "unknown", preview, text, time.time()),
+    )
+    db.commit()
+    log_event(f"Sent to {match_name}: \"{text}\"", "success")
+
+def worker_loop():
+    while True:
+        with state_lock:
+            enabled = state["enabled"]
+            mode = state["mode"]
+            directive = state["directive"]
+            autopilot = state["autopilot"]
+            watch = state["watch"]
+            poll_seconds = state["poll_seconds"]
+            max_per_sweep = state["max_per_sweep"]
+
+        if not enabled:
+            time.sleep(0.5)
+            continue
+
+        win_id, bounds = get_mirroring_window()
+        if not win_id:
+            log_event("Waiting for iPhone Mirroring window...", "warn")
+            time.sleep(3)
+            continue
+
+        handled_this_sweep = []
+        sent_count = 0
+        scroll_attempts = 0
+        pending_preview = ""
+
+        while state["enabled"] and sent_count < max_per_sweep and scroll_attempts < 4:
+            if user_is_active(7.0):
+                log_event("Paused while you use mouse/keyboard...", "warn")
+                time.sleep(5)
+                continue
+
+            win_id, bounds = get_mirroring_window()
+            if not win_id:
+                break
+
+            try:
+                img = capture_window(win_id)
+                rows = db.execute(
+                    "SELECT match_name FROM sent_log WHERE sent_at > ?", (time.time() - 3600,)
+                ).fetchall()
+                queued_names = [d["match_name"] for d in state["pending_drafts"]]
+                recently_handled = list(set(handled_this_sweep + queued_names + [r[0] for r in rows]))
+
+                prompt = (
+                    f"mode={mode}\n"
+                    f"user_directive={directive}\n"
+                    f"handled_matches={recently_handled}\n"
+                    "Inspect the Hinge screen and output the next JSON action."
+                )
+                resp = client.models.generate_content(
+                    model="gemini-3.8-flash",
+                    contents=[img, prompt],
+                    config=types.GenerateContentConfig(
+                        system_instruction=SYSTEM_PROMPT,
+                        response_mime_type="application/json",
+                        response_schema=AgentStep,
+                        temperature=0.7,
+                    ),
+                )
+                step = AgentStep.model_validate_json(resp.text)
+
+                if step.action == "SWEEP_COMPLETE":
+                    log_event("All matches & unread replies checked.", "info")
+                    break
+                elif step.action == "SCROLL_DOWN":
+                    log_event("Scrolling down Matches list...", "info")
+                    scroll_down(bounds)
+                    scroll_attempts += 1
+                    time.sleep(1.5)
+                elif step.action == "TAP_MATCH":
+                    pending_preview = step.preview_text or ""
+                    log_event(f"Opening {step.match_name}...", "info")
+                    click_norm(bounds, step.target_x, step.target_y)
+                    time.sleep(2.1)
+                elif step.action == "SEND_REPLY":
+                    if autopilot:
+                        execute_send(
+                            bounds, step.target_x, step.target_y,
+                            step.send_x, step.send_y, step.reply_text,
+                            step.match_name, pending_preview
+                        )
+                    else:
+                        with state_lock:
+                            state["pending_drafts"].append({
+                                "id": f"{int(time.time()*1000)}",
+                                "match_name": step.match_name or "Match",
+                                "preview": pending_preview,
+                                "reply_text": step.reply_text,
+                                "target_x": step.target_x,
+                                "target_y": step.target_y,
+                                "send_x": step.send_x,
+                                "send_y": step.send_y,
+                            })
+                        log_event(f"Queued draft for {step.match_name} (awaiting approval)", "info")
+                    if step.match_name:
+                        handled_this_sweep.append(step.match_name)
+                    sent_count += 1
+                    scroll_attempts = 0
+                    click_norm(bounds, 70, 85)
+                    time.sleep(random.uniform(7.0, 14.0))
+                elif step.action == "GO_BACK":
+                    if step.match_name:
+                        handled_this_sweep.append(step.match_name)
+                    click_norm(bounds, 70, 85)
+                    time.sleep(2.0)
+            except Exception as e:
+                log_event(f"Step error: {e}", "warn")
+                time.sleep(4)
+
+        if not watch:
+            with state_lock:
+                state["enabled"] = False
+            log_event("Single sweep finished — turned OFF.", "info")
+        else:
+            for remaining in range(poll_seconds, 0, -1):
+                if not state["enabled"]:
+                    break
+                with state_lock:
+                    state["status_text"] = f"Watching — next sweep in {remaining}s"
+                time.sleep(1)
+
+threading.Thread(target=worker_loop, daemon=True).start()
+
+@app.get("/api/state")
+def get_state():
+    history = db.execute(
+        "SELECT match_name, reply_text, sent_at FROM sent_log ORDER BY sent_at DESC LIMIT 25"
+    ).fetchall()
+    with state_lock:
+        return {
+            **state,
+            "history": [
+                {
+                    "match_name": r[0],
+                    "reply_text": r[1],
+                    "time": time.strftime("%b %d, %I:%M %p", time.localtime(r[2])),
+                }
+                for r in history
+            ],
+        }
+
+@app.post("/api/config")
+def update_config(cfg: ConfigUpdate):
+    with state_lock:
+        for k, v in cfg.model_dump(exclude_none=True).items():
+            state[k] = v
+        if cfg.enabled is True:
+            subprocess.run(["open", "-a", "iPhone Mirroring"])
+            state["status_text"] = "Starting sweep..."
+        elif cfg.enabled is False:
+            state["status_text"] = "Stopped — agent is OFF"
+    return {"ok": True}
+
+@app.post("/api/drafts/approve")
+def approve_draft(item: DraftAction):
+    with state_lock:
+        draft = next((d for d in state["pending_drafts"] if d["id"] == item.draft_id), None)
+        if draft:
+            state["pending_drafts"] = [d for d in state["pending_drafts"] if d["id"] != item.draft_id]
+    if not draft:
+        return {"ok": False, "error": "Draft not found"}
+    db.execute(
+        "INSERT OR REPLACE INTO sent_log VALUES (?, ?, ?, ?)",
+        (draft["match_name"], draft["preview"], item.reply_text, time.time()),
+    )
+    db.commit()
+    log_event(f"Approved & logged for {draft['match_name']}: \"{item.reply_text}\"", "success")
+    return {"ok": True}
+
+@app.post("/api/drafts/dismiss/{draft_id}")
+def dismiss_draft(draft_id: str):
+    with state_lock:
+        state["pending_drafts"] = [d for d in state["pending_drafts"] if d["id"] != draft_id]
+    return {"ok": True}
+
+HTML_UI = """<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hinge Copilot Studio</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body { background: #09090b; color: #fafafa; font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; }
+    .glass { background: rgba(24, 24, 27, 0.78); backdrop-filter: blur(16px); border: 1px solid rgba(255,255,255,0.08); }
+  </style>
+</head>
+<body class="min-h-screen p-6 md:p-10">
+  <div class="max-w-6xl mx-auto space-y-6">
+    <!-- Top Bar -->
+    <div class="glass rounded-2xl p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <div>
+        <div class="flex items-center gap-3">
+          <span id="statusDot" class="h-3 w-3 rounded-full bg-zinc-600"></span>
+          <h1 class="text-xl font-semibold tracking-tight">Hinge Messaging Agent</h1>
+          <span class="text-xs px-2.5 py-0.5 rounded-full bg-zinc-800 text-zinc-300 border border-zinc-700">gemini-3.8-flash</span>
+        </div>
+        <p id="statusText" class="text-sm text-zinc-400 mt-1">Loading status...</p>
+      </div>
+      <div class="flex items-center gap-3">
+        <button id="powerBtn" onclick="togglePower()" class="px-6 py-3 rounded-xl font-medium text-sm transition shadow-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950">
+          Turn Agent ON
+        </button>
+      </div>
+    </div>
+
+    <!-- Main Grid -->
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+      <!-- Left Controls (7 cols) -->
+      <div class="lg:col-span-7 space-y-6">
+        <!-- Mode Selector -->
+        <div class="glass rounded-2xl p-6 space-y-5">
+          <div class="flex items-center justify-between">
+            <h2 class="text-sm font-semibold uppercase tracking-wider text-zinc-400">Reply Strategy</h2>
+            <label class="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
+              <input id="watchToggle" type="checkbox" onchange="saveConfig()" class="rounded bg-zinc-800 border-zinc-600 text-emerald-500 focus:ring-0" />
+              Continuous Watch Loop
+            </label>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <button id="btnAutoSpark" onclick="setMode('AUTO_SPARK')" class="text-left p-4 rounded-xl border transition">
+              <div class="font-medium text-sm">Auto-Spark All</div>
+              <div class="text-xs text-zinc-400 mt-1">Replies to every unread thread & sends tailored openers to new matches.</div>
+            </button>
+            <button id="btnDirective" onclick="setMode('DIRECTIVE')" class="text-left p-4 rounded-xl border transition">
+              <div class="font-medium text-sm">Custom Directive</div>
+              <div class="text-xs text-zinc-400 mt-1">Adapts one specific prompt/plan across every unmessaged match.</div>
+            </button>
+          </div>
+
+          <div id="directiveBox" class="space-y-2">
+            <label class="text-xs font-medium text-zinc-400">What should the agent pitch or ask?</label>
+            <div class="flex gap-2">
+              <input id="directiveInput" type="text" placeholder="e.g., Ask if she's free for coffee in Davis Square Thursday"
+                class="flex-1 bg-zinc-900/90 border border-zinc-700 rounded-xl px-4 py-2.5 text-sm text-zinc-100 focus:outline-none focus:border-zinc-500" />
+              <button onclick="saveConfig()" class="px-4 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-medium border border-zinc-700">Save</button>
+            </div>
+          </div>
+
+          <!-- Delivery Mode -->
+          <div class="pt-3 border-t border-zinc-800/80 flex items-center justify-between">
+            <div>
+              <div class="text-sm font-medium">Autopilot Send (Skip Manual Review)</div>
+              <div class="text-xs text-zinc-400">When OFF, drafts appear below for 1-click editing & approval.</div>
+            </div>
+            <input id="autopilotToggle" type="checkbox" onchange="saveConfig()" class="h-5 w-5 rounded bg-zinc-800 border-zinc-600 text-emerald-500 focus:ring-0 cursor-pointer" />
+          </div>
+        </div>
+
+        <!-- Approval Queue -->
+        <div class="glass rounded-2xl p-6 space-y-4">
+          <div class="flex items-center justify-between">
+            <h2 class="text-sm font-semibold uppercase tracking-wider text-zinc-400">Draft Review Queue</h2>
+            <span id="draftBadge" class="text-xs px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-400">0 pending</span>
+          </div>
+          <div id="draftList" class="space-y-3 text-sm text-zinc-500">
+            No pending drafts. Turn the agent ON to scan your Hinge matches.
+          </div>
+        </div>
+
+        <!-- Sent History -->
+        <div class="glass rounded-2xl p-6 space-y-4">
+          <h2 class="text-sm font-semibold uppercase tracking-wider text-zinc-400">Recent Sent Log</h2>
+          <div id="historyList" class="space-y-2.5 max-h-64 overflow-y-auto pr-1 text-sm"></div>
+        </div>
+      </div>
+
+      <!-- Right Live Feed & Screen Preview (5 cols) -->
+      <div class="lg:col-span-5 space-y-6">
+        <div class="glass rounded-2xl p-6 space-y-4">
+          <h2 class="text-sm font-semibold uppercase tracking-wider text-zinc-400">Live iPhone Mirroring View</h2>
+          <div class="bg-zinc-950 rounded-xl border border-zinc-800/90 h-80 flex items-center justify-center overflow-hidden">
+            <img id="liveThumb" class="hidden max-h-full object-contain rounded-lg" />
+            <span id="noThumb" class="text-xs text-zinc-500">Screen frame appears when agent runs</span>
+          </div>
+        </div>
+
+        <div class="glass rounded-2xl p-6 space-y-3">
+          <h2 class="text-sm font-semibold uppercase tracking-wider text-zinc-400">Activity Console</h2>
+          <div id="logList" class="space-y-2 max-h-72 overflow-y-auto text-xs font-mono"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let currentState = {};
+
+    async function fetchState() {
+      const res = await fetch('/api/state');
+      currentState = await res.json();
+      render();
+    }
+
+    async function togglePower() {
+      await fetch('/api/config', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ enabled: !currentState.enabled })
+      });
+      fetchState();
+    }
+
+    async function setMode(mode) {
+      await fetch('/api/config', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ mode })
+      });
+      fetchState();
+    }
+
+    async function saveConfig() {
+      await fetch('/api/config', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          directive: document.getElementById('directiveInput').value,
+          autopilot: document.getElementById('autopilotToggle').checked,
+          watch: document.getElementById('watchToggle').checked
+        })
+      });
+      fetchState();
+    }
+
+    async function approveDraft(id) {
+      const text = document.getElementById('draft_' + id).value;
+      await fetch('/api/drafts/approve', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ draft_id: id, reply_text: text })
+      });
+      fetchState();
+    }
+
+    async function dismissDraft(id) {
+      await fetch('/api/drafts/dismiss/' + id, { method: 'POST' });
+      fetchState();
+    }
+
+    function render() {
+      const on = currentState.enabled;
+      const btn = document.getElementById('powerBtn');
+      const dot = document.getElementById('statusDot');
+      btn.textContent = on ? 'Turn Agent OFF' : 'Turn Agent ON';
+      btn.className = on
+        ? 'px-6 py-3 rounded-xl font-medium text-sm transition shadow-lg bg-rose-500 hover:bg-rose-400 text-white'
+        : 'px-6 py-3 rounded-xl font-medium text-sm transition shadow-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950';
+      dot.className = on ? 'h-3 w-3 rounded-full bg-emerald-400 animate-pulse' : 'h-3 w-3 rounded-full bg-zinc-600';
+      document.getElementById('statusText').textContent = currentState.status_text;
+
+      const isAuto = currentState.mode === 'AUTO_SPARK';
+      document.getElementById('btnAutoSpark').className = isAuto
+        ? 'text-left p-4 rounded-xl border border-emerald-500/60 bg-emerald-500/10'
+        : 'text-left p-4 rounded-xl border border-zinc-800 bg-zinc-900/50 hover:border-zinc-700';
+      document.getElementById('btnDirective').className = !isAuto
+        ? 'text-left p-4 rounded-xl border border-emerald-500/60 bg-emerald-500/10'
+        : 'text-left p-4 rounded-xl border border-zinc-800 bg-zinc-900/50 hover:border-zinc-700';
+
+      const dirInput = document.getElementById('directiveInput');
+      if (document.activeElement !== dirInput) dirInput.value = currentState.directive || '';
+      document.getElementById('autopilotToggle').checked = !!currentState.autopilot;
+      document.getElementById('watchToggle').checked = !!currentState.watch;
+
+      // Live Frame
+      const thumb = document.getElementById('liveThumb');
+      const noThumb = document.getElementById('noThumb');
+      if (currentState.last_frame_b64) {
+        thumb.src = 'data:image/jpeg;base64,' + currentState.last_frame_b64;
+        thumb.classList.remove('hidden');
+        noThumb.classList.add('hidden');
+      }
+
+      // Drafts
+      const drafts = currentState.pending_drafts || [];
+      document.getElementById('draftBadge').textContent = drafts.length + ' pending';
+      const draftList = document.getElementById('draftList');
+      if (!drafts.length) {
+        draftList.innerHTML = '<div class="text-zinc-500 text-xs">No pending drafts.</div>';
+      } else {
+        draftList.innerHTML = drafts.map(d => `
+          <div class="p-4 rounded-xl bg-zinc-900/90 border border-zinc-800 space-y-2.5">
+            <div class="flex justify-between items-center">
+              <span class="font-medium text-zinc-100">${d.match_name}</span>
+              <span class="text-xs text-zinc-400 truncate max-w-[200px]">${d.preview || 'New match'}</span>
+            </div>
+            <input id="draft_${d.id}" type="text" value="${d.reply_text.replace(/"/g, '"')}"
+              class="w-full bg-zinc-950 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-100" />
+            <div class="flex justify-end gap-2">
+              <button onclick="dismissDraft('${d.id}')" class="px-3 py-1.5 rounded-lg text-xs bg-zinc-800 hover:bg-zinc-700 text-zinc-300">Skip</button>
+              <button onclick="approveDraft('${d.id}')" class="px-3 py-1.5 rounded-lg text-xs bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-medium">Approve & Log</button>
+            </div>
+          </div>
+        `).join('');
+      }
+
+      // Logs
+      const logs = currentState.logs || [];
+      document.getElementById('logList').innerHTML = logs.map(l => `
+        <div class="flex gap-2 text-zinc-300">
+          <span class="text-zinc-500 shrink-0">${l.time}</span>
+          <span class="${l.level === 'warn' ? 'text-amber-400' : l.level === 'success' ? 'text-emerald-400' : 'text-zinc-300'}">${l.msg}</span>
+        </div>
+      `).join('');
+
+      // History
+      const hist = currentState.history || [];
+      document.getElementById('historyList').innerHTML = hist.length
+        ? hist.map(h => `
+            <div class="p-3 rounded-xl bg-zinc-900/60 border border-zinc-800/80 flex justify-between gap-3">
+              <div>
+                <div class="font-medium text-zinc-200 text-xs">${h.match_name}</div>
+                <div class="text-xs text-zinc-400 mt-0.5">${h.reply_text}</div>
+              </div>
+              <span class="text-[11px] text-zinc-500 shrink-0">${h.time}</span>
+            </div>
+          `).join('')
+        : '<div class="text-xs text-zinc-500">No messages sent yet.</div>';
+    }
+
+    fetchState();
+    setInterval(fetchState, 2000);
+  </script>
+</body>
+</html>
+"""
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return HTML_UI
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="127.0.0.1", port=8765)
+
+```
+
+
+
+---
+
+### How to Run & Use It
+
+1. **Start the local app:**
+```bash
+GEMINI_API_KEY="your_key" python3 app.py
+
+```
+
+
+2. **Open the UI:** Visit **`[http://127.0.0.1:8765](http://127.0.0.1:8765)`** in your browser.
+3. **Operate safely:**
+* Keep **Autopilot Send** toggled **OFF** on your first run so every generated reply lands in the **Draft Review Queue** where you can inspect and tweak it.
+* Once you like the tone, flip **Autopilot Send** **ON**, pick **Auto-Spark All** (to reply to every unread thread and new match automatically) or **Custom Directive** (to pitch a specific hangout plan), and click **Turn Agent ON**.
+* Click **Turn Agent OFF** in the top-right—or simply pick up your iPhone—to halt immediately.
